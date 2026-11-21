@@ -485,7 +485,8 @@ def probe(path: Path) -> dict:
     """The first video and audio stream of a file, and its duration, from ffprobe."""
     proc = subprocess.run(
         ["ffprobe", "-v", "error", "-of", "json",
-         "-show_entries", "stream=codec_type,codec_name,height,pix_fmt:format=duration", str(path)],
+         "-show_entries", "stream=codec_type,codec_name,height,pix_fmt,channels,color_transfer:format=duration",
+         str(path)],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -503,6 +504,26 @@ def probe(path: Path) -> dict:
     }
 
 
+# HDR video (HDR10 / Dolby Vision base layer, HLG). Squeezing it into 8-bit SDR without
+# tone mapping gives a grey, washed-out picture, so convert_to_mp4 maps it to BT.709.
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+           "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+# Rokus decode AAC in stereo and 5.1, not 7.1: 8-channel AAC plays as silence. Blu-ray
+# rips often carry only TrueHD/DTS-HD 7.1, so more than 6 channels are mixed down to 5.1.
+MAX_AUDIO_CHANNELS = 6
+
+
+def audio_args(a: dict) -> list[str]:
+    """ffmpeg audio options: copy AAC the Roku can play, else make AAC (5.1 at most)."""
+    channels = int(a.get("channels") or 2)
+    if a.get("codec_name") == "aac" and channels <= MAX_AUDIO_CHANNELS:
+        return ["-c:a", "copy"]
+    channels = min(channels, MAX_AUDIO_CHANNELS)
+    bitrate = "384k" if channels > 2 else "160k"
+    return ["-c:a", "aac", "-ac", str(channels), "-b:a", bitrate]
+
+
 def convert_to_mp4(vid: str, src: Path) -> None:
     """Write <vid>.mp4 as H.264/AAC, max 1080p. Copies a stream when it already fits."""
     info = probe(src)
@@ -511,6 +532,7 @@ def convert_to_mp4(vid: str, src: Path) -> None:
         raise RuntimeError("The downloaded file has no video stream.")
     # 8-bit 4:2:0 H.264 up to 1080p is what every Roku plays.
     video_ok = v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p" and (v.get("height") or 0) <= 1080
+    hdr = v.get("color_transfer") in HDR_TRANSFERS
 
     tmp = MEDIA_DIR / f"{vid}.conv.mp4"
     cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1",
@@ -518,9 +540,13 @@ def convert_to_mp4(vid: str, src: Path) -> None:
     if video_ok:
         cmd += ["-c:v", "copy"]
     else:
+        vf = "scale=-2:'min(1080,ih)'"
+        if hdr:
+            vf = TONEMAP + "," + vf
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-                "-vf", "scale=-2:'min(1080,ih)'"]
-    cmd += ["-c:a", "copy"] if a.get("codec_name") == "aac" else ["-c:a", "aac", "-b:a", "160k"]
+                "-vf", vf]
+    if a:
+        cmd += audio_args(a)
     cmd += ["-movflags", "+faststart", str(tmp)]
 
     with _convert_lock:
