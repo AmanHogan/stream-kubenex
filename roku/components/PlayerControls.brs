@@ -23,11 +23,26 @@ sub init()
     m.actions = []
     m.centerKind = "none"
     m.strayTicks = 0
+    m.dbgCount = 0
+    m.dbgBusyMs = 0
+    m.dbgClock = CreateObject("roTimespan")
+    m.dbgWork = CreateObject("roTimespan")
     reset()
 end sub
 
+' The video to control. Observe it once: every extra observeField on the same field
+' adds one more call per position update, and the calls pile up until the Roku is too
+' busy to answer the remote.
 sub onVideo()
-    m.top.video.observeField("position", "onPosition")
+    if m.dbgVideoCalls = invalid then m.dbgVideoCalls = 0
+    m.dbgVideoCalls = m.dbgVideoCalls + 1
+    v = m.top.video
+    if m.video <> invalid
+        if v <> invalid and m.video.isSameNode(v) then return
+        m.video.unobserveFieldScoped("position")
+    end if
+    m.video = v
+    if v <> invalid then v.observeFieldScoped("position", "onPosition")
 end sub
 
 ' A new video (or the player closed): nothing shown, no seek, focus on the bar.
@@ -96,26 +111,39 @@ end sub
 function duration() as Float
     d = 0
     if m.top.info <> invalid and m.top.info.duration <> invalid then d = m.top.info.duration
-    if d <= 0 and m.top.video <> invalid then d = m.top.video.duration
+    if d <= 0 and m.video <> invalid then d = m.video.duration
     return d
 end function
 
 function currentPosition() as Float
     if m.target >= 0 then return m.target
-    return m.top.video.position
+    return m.video.position
 end function
 
 ' A seek is waiting when the target is at least a second away from where the video is.
 function seekPending() as Boolean
-    return m.target >= 0 and Abs(m.target - m.top.video.position) >= 1
+    return m.target >= 0 and Abs(m.target - m.video.position) >= 1
 end function
 
 sub onPosition()
+    m.dbgWork.Mark()
+    onPositionWork()
+    m.dbgCount = m.dbgCount + 1
+    m.dbgBusyMs = m.dbgBusyMs + m.dbgWork.TotalMilliseconds()
+    if m.dbgClock.TotalMilliseconds() >= 20000
+        print "[dbg] controls positions="; m.dbgCount; " onVideoCalls="; m.dbgVideoCalls; " busyMs="; m.dbgBusyMs; " in "; m.dbgClock.TotalMilliseconds(); " ms mode="; m.mode
+        m.dbgCount = 0
+        m.dbgBusyMs = 0
+        m.dbgClock.Mark()
+    end if
+end sub
+
+sub onPositionWork()
     ' Safety net. The position only moves while playing; a pause, fast-forward or
     ' rewind icon must not stay then. Wait for 3 updates (about 1.5 s) in a row, since
     ' a pause just asked for may still report "playing" once.
     stray = m.centerKind = "pause" or m.centerKind = "ff" or m.centerKind = "rew"
-    if stray and m.top.video.state = "playing"
+    if stray and m.video.state = "playing"
         m.strayTicks = m.strayTicks + 1
         if m.strayTicks >= 3 then onPlaying()
     else
@@ -178,7 +206,7 @@ end sub
 sub refreshCenter()
     if m.mode <> "paused" then return
     if seekPending()
-        delta = m.target - m.top.video.position
+        delta = m.target - m.video.position
         if delta > 0
             if m.centerKind <> "ff" then setCenter("ff")
             m.centerText.text = "+" + clock(delta)
@@ -199,7 +227,7 @@ function showPaused(params = invalid as Dynamic) as Boolean
     ' A seek sent with OK/Play may leave the player paused; carry on playing.
     if m.resumeAfterSeek
         m.resumeAfterSeek = false
-        m.top.video.control = "resume"
+        m.video.control = "resume"
         return true
     end if
     if m.mode <> "paused"
@@ -253,7 +281,7 @@ end sub
 ' A seek only moves the target. OK or Play sends it to the player.
 
 sub scrub(delta as Integer)
-    v = m.top.video
+    v = m.video
     if m.mode <> "paused"
         ' Start from where it is playing now, and pause there.
         m.target = v.position
@@ -276,7 +304,7 @@ sub scrub(delta as Integer)
 end sub
 
 sub togglePlay()
-    v = m.top.video
+    v = m.video
     if m.mode = "paused" or v.state = "paused"
         if seekPending()
             jumpAndPlay(m.target)
@@ -292,8 +320,8 @@ end sub
 ' resumes it instead of showing the paused screen.
 sub jumpAndPlay(seconds as Float)
     m.resumeAfterSeek = true
-    m.top.video.seek = seconds
-    m.top.video.control = "resume"
+    m.video.seek = seconds
+    m.video.control = "resume"
 end sub
 
 ' MainScene: Play from beginning (from the icon or the * menu).
@@ -365,5 +393,6 @@ end function
 
 function onKeyEvent(key as String, press as Boolean) as Boolean
     if not press then return false
+    print "[dbg] controls key "; key; " mode="; m.mode; " state="; m.video.state
     return handleKey(key)
 end function

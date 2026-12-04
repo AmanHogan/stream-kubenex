@@ -19,7 +19,7 @@
   <children>
     <Rectangle color="0x000000FF" width="1920" height="1080" />
     <!-- The show's background, dim, behind everything; darker on the left. -->
-    <Poster id="backdrop" width="1920" height="1080" loadWidth="1920" loadHeight="1080" loadDisplayMode="scaleToZoom" opacity="0.35" />
+    <Poster id="backdrop" width="1920" height="1080" loadWidth="960" loadHeight="540" loadDisplayMode="scaleToZoom" opacity="0.35" />
     <Poster uri="pkg:/images/fade_left.png" width="1200" height="1080" loadDisplayMode="scaleToFill" />
 
     <Logo id="logo" translation="[96,70]" maxWidth="520" maxHeight="180" />

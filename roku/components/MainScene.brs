@@ -53,6 +53,13 @@ sub init()
     m.dialog.observeField("selected", "onDialogSelected")
     m.dialog.observeField("cancelled", "onDialogCancelled")
     m.controls.observeField("action", "onControlsAction")
+    m.watchdog = CreateObject("roSGNode", "Timer")
+    m.watchdog.repeat = true
+    m.watchdog.duration = 20
+    m.watchdog.observeField("fire", "onWatchdog")
+    m.memory = CreateObject("roAppMemoryMonitor")
+    m.calls = { position: 0, state: 0, api: 0, worstGapMs: 0 }
+    m.positionClock = CreateObject("roTimespan")
 
     m.api = CreateObject("roSGNode", "ApiTask")
     m.api.observeField("completed", "onApiCompleted")
@@ -66,6 +73,7 @@ sub init()
     m.choices = []
     m.wasPlaying = false      ' was the video playing when a menu opened over it
     m.underPlayer = invalid   ' screens hidden while a video plays, to show again after
+    m.stashedPictures = []    ' their pictures, given back to memory until then
     m.detailsVideo = invalid  ' the video on the details screen
     m.previewing = invalid    ' the video in the preview
     ' Subtitle choice, kept on this Roku: "off", or "<language>" / "<language>:sdh".
@@ -337,6 +345,8 @@ sub stopPreview()
     m.previewing = invalid
     m.preview.visible = false
     m.previewVideo.control = "stop"
+    ' A stopped Video still holds its stream; let it go.
+    m.previewVideo.content = invalid
 end sub
 
 ' --- server updates -----------------------------------------------------------
@@ -356,6 +366,7 @@ sub reloadAfterUpdates()
 end sub
 
 sub onApiCompleted()
+    m.calls.api = m.calls.api + 1
     m.inFlight = m.inFlight - 1
     if m.inFlight <= 0 and m.pendingReload
         m.pendingReload = false
@@ -401,6 +412,7 @@ end sub
 ' --- player -------------------------------------------------------------------
 
 sub play(v as Object, start as Integer)
+    dbg("play " + strOr(v.id) + " " + episodeLabel(v) + " from " + start.ToStr())
     ' Most Rokus decode one video at a time.
     stopPreview()
     m.home.callFunc("stopHero", {})
@@ -430,6 +442,16 @@ sub play(v as Object, start as Integer)
     m.controls.visible = true
     m.controls.setFocus(true)
     m.video.control = "play"
+    m.watchdog.control = "start"
+end sub
+
+sub onWatchdog()
+    mem = ""
+    if m.memory <> invalid then mem = " mem%=" + m.memory.GetMemoryLimitPercent().ToStr() + " availKiB=" + m.memory.GetChannelAvailableMemory().ToStr()
+    c = m.calls
+    mem = mem + " calls{pos=" + c.position.ToStr() + " state=" + c.state.ToStr() + " api=" + c.api.ToStr() + " worstGapMs=" + c.worstGapMs.ToStr() + " inFlight=" + m.inFlight.ToStr() + "}"
+    m.calls = { position: 0, state: 0, api: 0, worstGapMs: 0 }
+    dbg("watchdog" + mem + " state=" + m.video.state + " pos=" + Int(m.video.position).ToStr() + " skip=" + m.skip.visible.ToStr() + " upNext=" + m.upNext.visible.ToStr() + " dialog=" + m.dialog.visible.ToStr() + " focus=" + focusPath(m.top))
 end sub
 
 ' The screens under the full-screen video are hidden while it plays: the Roku would
@@ -437,16 +459,20 @@ end sub
 sub hideUnderPlayer()
     if m.underPlayer <> invalid then return
     m.underPlayer = []
+    m.stashedPictures = []
     for each n in [m.home, m.detailsBack, m.details, m.showScreen]
         if n.visible
             m.underPlayer.Push(n)
             n.visible = false
         end if
+        releasePictures(n, m.stashedPictures)
     end for
 end sub
 
 sub showUnderPlayer()
     if m.underPlayer = invalid then return
+    restorePictures(m.stashedPictures)
+    m.stashedPictures = []
     for each n in m.underPlayer
         n.visible = true
     end for
@@ -475,6 +501,10 @@ sub setControlsInfo(v as Object)
 end sub
 
 sub onVideoPosition()
+    m.calls.position = m.calls.position + 1
+    gap = m.positionClock.TotalMilliseconds()
+    m.positionClock.Mark()
+    if gap > m.calls.worstGapMs then m.calls.worstGapMs = gap
     v = m.current
     if v = invalid then return
     seconds = Int(m.video.position)
@@ -513,6 +543,7 @@ sub hideSkip()
 end sub
 
 sub showUpNext()
+    dbg("upNext show")
     m.upNextState = "showing"
     m.upNextTitle.text = "Up next: " + episodeLabel(m.videos[m.current.next_id])
     m.countdownLeft = 10
@@ -544,6 +575,7 @@ sub dismissUpNext()
 end sub
 
 sub playNext()
+    dbg("playNext")
     m.countdown.control = "stop"
     m.upNext.visible = false
     if m.current = invalid or m.current.next_id = invalid then return
@@ -660,7 +692,9 @@ sub restoreCaptionMode()
 end sub
 
 sub onVideoState()
+    m.calls.state = m.calls.state + 1
     state = m.video.state
+    dbg("video " + state + " pos=" + Int(m.video.position).ToStr() + " focus=" + focusPath(m.top))
     ' Subtitle tracks are known once the video plays; apply the saved choice then.
     if state = "playing" and not m.subsApplied then applySubtitles()
     if state = "paused"
@@ -686,6 +720,8 @@ sub onVideoState()
 end sub
 
 sub closeVideo()
+    dbg("closeVideo")
+    m.watchdog.control = "stop"
     if m.current <> invalid and m.video.state <> "finished" then saveProgress(Int(m.video.position))
     m.current = invalid
     hideOverlays()
@@ -846,6 +882,7 @@ end sub
 
 function onKeyEvent(key as String, press as Boolean) as Boolean
     if not press then return false
+    if m.video.visible then dbg("scene key " + key + " focus=" + focusPath(m.top))
     if m.video.visible
         if key = "back"
             if m.upNext.visible

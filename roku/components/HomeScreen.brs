@@ -183,6 +183,8 @@ function stopHero(params = invalid as Dynamic) as Boolean
     if m.heroPlayingId <> ""
         m.heroPlayingId = ""
         m.heroVideo.control = "stop"
+        ' A stopped Video still holds its stream; let it go.
+        m.heroVideo.content = invalid
     end if
     m.heroVideo.visible = false
     return true

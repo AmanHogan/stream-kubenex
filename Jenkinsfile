@@ -1,5 +1,5 @@
 // Build the downloader image in-cluster with kaniko, push it to the LAN registry,
-// then bump the tag in k3s-data-platform. ArgoCD sees that commit and deploys it.
+// then bump the tag in kubernetes-homelab. ArgoCD sees that commit and deploys it.
 // No Docker on the Mac, no port-forward, no crane.
 
 pipeline {
@@ -37,7 +37,7 @@ spec:
   environment {
     REGISTRY   = "192.168.4.245:5001"
     IMAGE      = "stream-kubenex"
-    INFRA_REPO = "github.com/AmanHogan/k3s-data-platform.git"
+    INFRA_REPO = "github.com/AmanHogan/kubernetes-homelab.git"
     MANIFEST   = "manifests/stream-kubenex/deployment.yaml"
   }
 

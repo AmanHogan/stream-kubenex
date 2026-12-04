@@ -2,16 +2,18 @@
 
 Download videos with yt-dlp on the k3s cluster and stream them on the LAN to a private Roku channel.
 
-```
-Web form / curl ──► app (FastAPI + yt-dlp) ──► /data/media/<id>.mp4 + .jpg   (local-path PVC on k3s-agent-2)
-                                                        │
-Roku channel ◄── http://192.168.4.247 ── nginx (same pod): /media/* from disk (range requests), /* → app
-```
+![Where stream-kubenex runs: Rokus and the Mac on the LAN call 192.168.4.247; one pod (nginx + FastAPI app) on k3s-agent-2 keeps the videos on a USB SSD](docs/diagrams/architecture.drawio.svg)
 
+- One pod on k3s-agent-2 has two containers. **nginx** serves `/media/*` from disk with range
+  requests (so the Roku can seek) and sends everything else to the **app** (FastAPI, yt-dlp,
+  ffmpeg, SQLite).
 - Videos are H.264 + AAC MP4, max 1080p, with `+faststart`. The Roku plays them directly.
 - If a site has no H.264 format, the app downloads the best format and converts it once
   with ffmpeg (status `converting`). Streams that already fit are copied, not re-encoded.
   One conversion runs at a time.
+- HDR video (HDR10, HLG) is tone-mapped to SDR BT.709. Without this, it looks grey and washed out.
+- Audio with more than 6 channels (7.1 TrueHD, DTS-HD) is mixed down to 5.1 AAC. A Roku plays
+  8-channel AAC as silence.
 - Two lanes, one download each. Page URLs from the web form wait in a queue. Media URLs from
   the browser extension start at once, because signed URLs expire in minutes.
 - New downloads fail when the disk has less than `MIN_FREE_GB` (15) free.
@@ -26,6 +28,10 @@ Roku channel ◄── http://192.168.4.247 ── nginx (same pod): /media/* fr
 | Browser extension | `extension/` (see below) |
 | Add by curl | `curl -X POST http://192.168.4.247/api/downloads -H "X-Api-Token: $TOKEN" -H 'Content-Type: application/json' -d '{"url":"<url>"}'` |
 | Roku library | http://192.168.4.247/api/library (no token). `/api/feed` is the old flat list, kept for older channel builds. |
+
+## How a video gets in
+
+![How a video gets into the library: three lanes, yt-dlp or file import, ffmpeg convert, files on /data](docs/diagrams/video-pipeline.drawio.svg)
 
 ## Library: movies, TV shows, clips
 
@@ -57,6 +63,27 @@ By curl (streams the file, any size):
 ```bash
 curl -X POST "http://192.168.4.247/api/uploads?filename=my-video.mp4" -H "X-Api-Token: $TOKEN" -T ~/Downloads/my-video.mp4
 ```
+
+### Big files: convert on the Mac first
+
+A 1080p HEVC/HDR Blu-ray rip converts slowly on the Mini PCs (about 40 minutes for one
+Game of Thrones episode). The Mac's hardware encoder did the same episode at about 9× real time. Run this on the **Mac** (Homebrew
+`ffmpeg`), then import the `.mp4`:
+
+```bash
+ffmpeg -hide_banner -y -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -i "in.mkv" -map 0:v:0 -map 0:a:0 -vf "scale_vt=color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,hwdownload,format=p010le,format=yuv420p" -c:v h264_videotoolbox -b:v 8M -profile:v high -c:a aac -ac 6 -b:a 384k -movflags +faststart "out.mp4"
+```
+
+- `scale_vt` converts HDR to BT.709 on the GPU. Homebrew's ffmpeg has no `zscale`, so the
+  server's tone-map filter does not work on the Mac.
+- `-ac 6` makes 5.1 AAC. Use `-ac 2 -b:a 160k` for a stereo source.
+- The command keeps only the first video and audio track. Subtitle tracks are dropped: add
+  them afterwards with **Subtitles → Add subtitle file…**.
+- The server copies a file like this without re-encoding. The import takes seconds.
+
+The app container's memory limit is 3 GiB. ffmpeg needs more than 1 GiB to decode and
+tone-map 10-bit HEVC; at the old 1 GiB limit the kernel killed it, and the import failed with
+an empty `ffmpeg failed:` message.
 
 ## Browser extension (one-click download)
 
@@ -90,15 +117,15 @@ need a login do not work (by design). DRM sites (Netflix, Disney+, Prime) cannot
 
 ## Build and deploy (CI/CD)
 
-```
-git push ──► Jenkins (polls every 3 min) ──► kaniko builds downloader/ in-cluster
-         ──► 192.168.4.245:5001/stream-kubenex:<build>-<commit>
-         ──► commits the new tag to k3s-data-platform/manifests/stream-kubenex
-         ──► ArgoCD syncs it to namespace `stream`
-```
+![Build and deploy: git push, Jenkins polls, kaniko builds and pushes to the registry, a commit to kubernetes-homelab, ArgoCD syncs namespace stream](docs/diagrams/cicd.drawio.svg)
 
-- The Kubernetes manifests live in `k3s-data-platform/manifests/stream-kubenex/`, not here.
-  The ArgoCD Application is `k3s-data-platform/argocd-apps/stream-kubenex.yaml`.
+A push to `main` is live in 5 to 8 minutes: up to 3 minutes for Jenkins to poll, about
+2 minutes to build, then up to 3 minutes for ArgoCD to poll the infra repo. The Deployment
+uses `Recreate`: the old pod stops before the new one starts, so **do not push during an
+upload or a conversion**.
+
+- The Kubernetes manifests live in `kubernetes-homelab/manifests/stream-kubenex/`, not here.
+  The ArgoCD Application is `kubernetes-homelab/argocd-apps/stream-kubenex.yaml`.
 - Jenkins job: Pipeline from SCM, `https://github.com/AmanHogan/stream-kubenex.git`, branch
   `main`, credential `github-pat`, script path `Jenkinsfile`. The `Jenkinsfile` sets the
   polling trigger itself after the first run.
@@ -114,6 +141,9 @@ git push ──► Jenkins (polls every 3 min) ──► kaniko builds downloade
 1. Enable Developer Mode on the Roku: Home ×3, Up ×2, Right, Left, Right, Left, Right. Set a password.
 2. `ROKU_IP=<roku ip> scripts/roku-sideload.sh` (it prompts for the dev password)
    (or run `scripts/roku-package.sh` and upload `build/stream-kubenex-roku.zip` at `http://<roku ip>`).
+   Sideload every TV after each channel change: living room `192.168.4.20`, bedroom
+   `192.168.4.72`. A TV can drop a dev channel (for example after a firmware update); sideload
+   it again.
 3. Home opens on the **hero card** (most of the screen, rounded): the last watched video, with
    its logo, episode, synopsis, progress, **Resume** and **Go to show**. After 15 seconds it
    plays in the card behind the text with sound, from where you stopped (it never changes your
@@ -224,12 +254,40 @@ Check the code without a Roku: `npx -p brighterscript bsc --rootDir roku --creat
 
 ## Storage
 
-The VM root volume is 100 GB, but each VM disk has about 118 GB of unallocated LVM space.
-To use it on k3s-agent-2 (run as root on k3s-agent-2, online, no reboot):
+Videos live on an external **SanDisk Extreme 1 TB USB SSD** (916 GB ext4; 178 GB used on
+2026-12-04):
+
+| Layer | What |
+|---|---|
+| pve3 (Proxmox) | The SSD is passed through to the VM as `scsi1` (`discard=on`). |
+| k3s-agent-2 (VM) | `/dev/sdb1`, ext4 label `stream-media`, mounted at `/mnt/stream-media` (fstab, `nofail`). |
+| Kubernetes | Static local PV `stream-media` at `/mnt/stream-media/stream`, reclaim policy **Retain**, and PVC `stream-media` in namespace `stream`. The pod mounts it at `/data`. |
+| Files | `/data/media/<id>.mp4`, `.jpg`, `.sub<n>.vtt`, `art/`, and the database `/data/stream.db`. |
+
+Safety:
+
+- The `stream` folder exists only on the drive. If the drive does not mount, the PV path is
+  missing, the kubelet refuses to start the pod, and videos can never fill the VM disk.
+- Retain: deleting the PVC or the PV in Kubernetes never deletes the videos. ArgoCD also
+  carries `Prune=false,Delete=false` on both.
+- **Do not `lvextend` the VM root volume.** k3s-agent-2 shows about 118 GB of free LVM space,
+  but it is not real: on pve3 the VM disk is thin-provisioned on a 141 GB thin pool. Filling
+  the VM can overflow the pool.
+- The old local-path PVC `stream-data` (on the VM disk) is a backup copy from before the move
+  and is not mounted. Its reclaim policy is Delete: deleting it deletes that copy. To retire it,
+  remove `pvc.yaml` from the infra repo's kustomization, then
+  `kubectl delete pvc stream-data -n stream`.
+
+Check free space (on the Mac, over Tailscale):
 
 ```bash
-lvextend -l +100%FREE /dev/ubuntu-vg/ubuntu-lv
-resize2fs /dev/mapper/ubuntu--vg-ubuntu--lv
+ssh aman@100.89.108.57 df -h /mnt/stream-media
 ```
 
-Deleting the `stream-data` PVC deletes every video (local-path reclaim policy is Delete).
+New downloads and imports fail when less than `MIN_FREE_GB` (15 GB) is free.
+
+## Diagrams
+
+The diagrams in `docs/diagrams/` are `.drawio.svg` files: GitHub shows them as pictures, and
+draw.io (desktop, web, or the VS Code extension `hediet.vscode-drawio`) opens them for editing,
+because each file carries its draw.io source.
