@@ -15,8 +15,10 @@ spec:
       command: ["sleep"]
       args: ["infinity"]
       tty: true
-    - name: git
-      image: alpine/git:2.45.2
+    # The official kustomize image. It is Alpine with git, so this one container
+    # clones the infra repo, sets the image tag, and pushes.
+    - name: kustomize
+      image: registry.k8s.io/kustomize/kustomize:v5.7.1
       command: ["sleep"]
       args: ["infinity"]
       tty: true
@@ -38,7 +40,7 @@ spec:
     REGISTRY   = "192.168.4.245:5001"
     IMAGE      = "stream-kubenex"
     INFRA_REPO = "github.com/AmanHogan/kubernetes-homelab.git"
-    MANIFEST   = "manifests/stream-kubenex/deployment.yaml"
+    OVERLAY    = "apps/stream-kubenex/overlays/prod"
   }
 
   stages {
@@ -72,7 +74,7 @@ spec:
 
     stage('Update manifest & push (GitOps)') {
       steps {
-        container('git') {
+        container('kustomize') {
           withCredentials([usernamePassword(credentialsId: 'github-pat',
                                              usernameVariable: 'GIT_USER',
                                              passwordVariable: 'GIT_TOKEN')]) {
@@ -84,10 +86,11 @@ spec:
               git clone "https://${GIT_USER}:${GIT_TOKEN}@${INFRA_REPO}" infra
               cd infra
 
-              # Only the app container: its image is the one under ${REGISTRY}/${IMAGE}.
-              sed -i "s#image: .*/${IMAGE}:.*#image: ${REGISTRY}/${IMAGE}:${TAG}#" ${MANIFEST}
+              # Set the tag in the overlay's images: list. Kustomize applies it to
+              # every container that uses ${REGISTRY}/${IMAGE}, and only those.
+              ( cd ${OVERLAY} && kustomize edit set image ${REGISTRY}/${IMAGE}:${TAG} )
 
-              git add ${MANIFEST}
+              git add ${OVERLAY}/kustomization.yaml
               git commit -m "Deploy ${IMAGE}:${TAG}" || { echo "No manifest change"; exit 0; }
               git push origin master
             '''
@@ -99,7 +102,7 @@ spec:
 
   post {
     success {
-      echo "Built ${REGISTRY}/${IMAGE}:${TAG} and updated the manifest. ArgoCD will deploy it."
+      echo "Built ${REGISTRY}/${IMAGE}:${TAG} and set the tag in ${OVERLAY}. ArgoCD will deploy it."
     }
   }
 }
