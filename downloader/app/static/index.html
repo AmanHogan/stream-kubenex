@@ -104,6 +104,13 @@ function el(tag, props = {}, ...kids) {
   return e;
 }
 
+// The API gives full links with the LAN address, because the Roku needs them. This
+// page uses only the path, so links also work at its other address (Tailscale, HTTPS).
+function samePage(url) {
+  const u = new URL(url, location.href);
+  return u.pathname.startsWith("/media/") ? u.pathname + u.search : url;
+}
+
 function fmtDuration(s) {
   if (!s) return "";
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
@@ -169,7 +176,7 @@ function setWatched(ids, watched) {
 
 function row(v) {
   if (editing === v.id) return editRow(v);
-  const thumb = v.thumbnail ? el("img", { src: v.thumbnail, alt: "" }) : el("div", { className: "ph" });
+  const thumb = v.thumbnail ? el("img", { src: samePage(v.thumbnail), alt: "" }) : el("div", { className: "ph" });
   let status = v.status;
   const busy = v.status === "downloading" || v.status === "converting";
   if (busy) status += " " + Math.round(v.progress * 100) + "%";
@@ -189,7 +196,7 @@ function row(v) {
 
   const actions = el("div", { className: "actions" });
   if (v.status === "ready") {
-    actions.append(el("a", { href: v.url, target: "_blank", textContent: "Play" }));
+    actions.append(el("a", { href: samePage(v.url), target: "_blank", textContent: "Play" }));
     actions.append(el("button", { className: "ghost", textContent: v.watched ? "Unwatch" : "Watched",
       title: v.watched ? "Mark as not watched" : "Mark as watched", onclick: () => setWatched([v.id], !v.watched) }));
     const n = (v.subtitles || []).length;
@@ -333,7 +340,7 @@ function editRow(v) {
     if (ev.key === "Enter" && ev.target.tagName !== "TEXTAREA") save();
     if (ev.key === "Escape") { editing = null; render(); }
   });
-  const thumb = v.thumbnail ? el("img", { src: v.thumbnail, alt: "" }) : el("div", { className: "ph" });
+  const thumb = v.thumbnail ? el("img", { src: samePage(v.thumbnail), alt: "" }) : el("div", { className: "ph" });
   return el("li", {}, thumb, form);
 }
 
@@ -553,7 +560,7 @@ function artPanel(path, artwork, label) {
   const slots = ART_SLOTS.map(([slot, name, hint, w, h]) => el("div", { className: "art-slot", style: `width:${Math.max(w, 200)}px` },
     el("strong", { textContent: name }),
     el("div", { className: "pic", style: `width:${w}px; height:${h}px` },
-      artwork[slot] ? el("img", { src: artwork[slot], alt: "" }) : "none"),
+      artwork[slot] ? el("img", { src: samePage(artwork[slot]), alt: "" }) : "none"),
     el("div", { className: "muted", textContent: hint }),
     el("div", { className: "row" },
       el("button", { textContent: artwork[slot] ? "Change" : "Upload", onclick: () => upload(slot) }),
@@ -585,7 +592,7 @@ function showRows(list) {
         sm.credits_before_end != null ? `credits ${fmtTime(sm.credits_before_end)} before end` : ""].filter(Boolean).join(" · ");
       const art = sm.artwork || {};
       out.push(el("li", { className: "group show" },
-        art.background ? el("img", { className: "art", src: art.background, alt: "" }) : "",
+        art.background ? el("img", { className: "art", src: samePage(art.background), alt: "" }) : "",
         name, " ",
         el("span", { textContent: summary || "no intro/credits markers" }), " ",
         v.show ? el("button", { className: "ghost", textContent: "Details",
