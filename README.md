@@ -64,22 +64,47 @@ By curl (streams the file, any size):
 curl -X POST "http://192.168.4.247/api/uploads?filename=my-video.mp4" -H "X-Api-Token: $TOKEN" -T ~/Downloads/my-video.mp4
 ```
 
-### Big files: convert on the Mac first
+### Big files: convert on the Mac first ("Convert for Roku" app)
 
 A 1080p HEVC/HDR Blu-ray rip converts slowly on the Mini PCs (about 40 minutes for one
-Game of Thrones episode). The Mac's hardware encoder did the same episode at about 9× real time. Run this on the **Mac** (Homebrew
-`ffmpeg`), then import the `.mp4`:
+Game of Thrones episode). The Mac's hardware encoder did the same episode at about 9× real
+time. The **Convert for Roku** app does that conversion on the Mac, so the server only copies
+the result (seconds).
+
+Set up once, on the **Mac** (needs Homebrew `ffmpeg`):
 
 ```bash
-ffmpeg -hide_banner -y -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -i "in.mkv" -map 0:v:0 -map 0:a:0 -vf "scale_vt=color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,hwdownload,format=p010le,format=yuv420p" -c:v h264_videotoolbox -b:v 8M -profile:v high -c:a aac -ac 6 -b:a 384k -movflags +faststart "out.mp4"
+scripts/make-mac-app.sh
 ```
 
-- `scale_vt` converts HDR to BT.709 on the GPU. Homebrew's ffmpeg has no `zscale`, so the
-  server's tone-map filter does not work on the Mac.
-- `-ac 6` makes 5.1 AAC. Use `-ac 2 -b:a 160k` for a stereo source.
-- The command keeps only the first video and audio track. Subtitle tracks are dropped: add
-  them afterwards with **Subtitles → Add subtitle file…**.
-- The server copies a file like this without re-encoding. The import takes seconds.
+This builds `~/Applications/Convert for Roku.app`. Drag it to the Dock. Then:
+
+1. **Drop** video files or folders on the icon, or **click** it to pick files.
+2. Choose **Convert only** or **Convert and upload**.
+3. A Terminal window shows the progress. A notification says when it is done.
+
+The first run asks to let the app control Terminal: allow it. Run `make-mac-app.sh` again if
+you move the repo; the app calls `scripts/mac-convert.py` by its full path.
+
+The same converter runs without the app:
+
+```bash
+scripts/mac-convert.py ~/Downloads/*.mkv
+```
+```bash
+scripts/mac-convert.py --upload ~/Downloads/Naruto
+```
+
+What it does (the same rules as the server, so the server never re-encodes):
+
+| Part | Rule |
+|---|---|
+| Video | Copies H.264 8-bit up to 1080p. Otherwise encodes with `h264_videotoolbox` (8 Mb/s at 1080p), scaled to max 1080p. |
+| HDR | HDR10 and HLG are converted to SDR BT.709 on the GPU (`scale_vt`). Homebrew's ffmpeg has no `zscale`, so the server's tone-map filter does not work on the Mac. |
+| Audio | First track. Copies AAC with 6 channels or fewer. Otherwise AAC, 5.1 at most (384k) or stereo (160k). |
+| Subtitles | Text tracks (SRT, ASS, WebVTT) go into the MP4 with their language and Forced/SDH flags; the server extracts them on import. Picture tracks (PGS, VobSub) cannot be kept. |
+| Output | `<name>.mp4` next to the input (`<name> (Roku).mp4` if that is taken). An MP4 that already fits is not touched. |
+| Upload | `--upload` sends each result to `/api/uploads` as `<name>.mp4`, so the library guesses the show and episode from the original name. It reads the token with `kubectl` (Tailscale must be on) and never prints it. |
 
 The app container's memory limit is 3 GiB. ffmpeg needs more than 1 GiB to decode and
 tone-map 10-bit HEVC; at the old 1 GiB limit the kernel killed it, and the import failed with
