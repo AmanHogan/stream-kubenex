@@ -5,13 +5,17 @@ Run on the Mac (needs Homebrew ffmpeg):
     scripts/mac-convert.py FILE_OR_FOLDER ...            # convert only
     scripts/mac-convert.py --upload FILE_OR_FOLDER ...   # convert, then import to the server
 
+    scripts/mac-convert.py --audio jpn FILE ...          # keep Japanese audio, not English
+    scripts/mac-convert.py --ask FILE ...                # ask when a file has several languages
+
 Or use the "Convert for Roku" app (scripts/make-mac-app.sh): drop files on it, or click it
 to pick files.
 
 The rules match the server's (downloader/app/main.py), so the server never re-encodes:
 - Video: copy H.264 8-bit 4:2:0 up to 1080p. Otherwise encode with the Mac's hardware
   encoder (h264_videotoolbox), max 1080p. HDR (PQ, HLG) is converted to SDR BT.709.
-- Audio (first track): copy AAC with 6 channels or fewer. Otherwise AAC, 5.1 at most
+- Audio: keep one track. English when the file has it, else the file's default track
+  (downloader/app/audio.py has the rule). Copy AAC with 6 channels or fewer. Otherwise AAC, 5.1 at most
   (a Roku plays 8-channel AAC as silence).
 - Text subtitle tracks (SRT, ASS, WebVTT, mov_text) go into the MP4 as mov_text, with their
   language and Forced/SDH flags. The server extracts them on import. Picture subtitles
@@ -33,6 +37,11 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+
+# The server's own track rules, so both sides pick the same audio.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "downloader"))
+from app import audio, subtitles  # noqa: E402
 
 SERVER = os.environ.get("STREAM_SERVER", "http://192.168.4.247")
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".mov", ".avi", ".ts", ".m2ts", ".mts", ".webm", ".wmv",
@@ -76,7 +85,7 @@ def is_high_bit(v: dict) -> bool:
 def probe(path: Path) -> dict:
     proc = subprocess.run(
         ["ffprobe", "-v", "error", "-of", "json", "-show_entries",
-         "stream=index,codec_type,codec_name,width,height,pix_fmt,channels,color_transfer"
+         "stream=index,codec_type,codec_name,width,height,pix_fmt,color_transfer"
          ":stream_tags=language,title:stream_disposition=forced,hearing_impaired,attached_pic"
          ":format=duration", str(path)],
         capture_output=True, text=True)
@@ -86,7 +95,6 @@ def probe(path: Path) -> dict:
     streams = data.get("streams", [])
     videos = [s for s in streams if s.get("codec_type") == "video"
               and not s.get("disposition", {}).get("attached_pic")]
-    audios = [s for s in streams if s.get("codec_type") == "audio"]
     subs = [s for s in streams if s.get("codec_type") == "subtitle"]
     v = videos[0] if videos else None
     if v and v.get("color_transfer") not in HDR_TRANSFERS and is_high_bit(v):
@@ -104,7 +112,7 @@ def probe(path: Path) -> dict:
             pass
     return {
         "video": v,
-        "audio": audios[0] if audios else None,
+        "audios": audio.tracks(path),
         "text_subs": [s for s in subs if s.get("codec_name") in TEXT_SUBS],
         "picture_subs": [s for s in subs if s.get("codec_name") not in TEXT_SUBS],
         "duration": float(data.get("format", {}).get("duration") or 0),
@@ -220,21 +228,64 @@ def run_ffmpeg(cmd: list[str], duration: float) -> None:
     say()
 
 
-def convert(src: Path) -> tuple[Path, str]:
-    """Returns (file to import, what happened)."""
+def describe(t: dict) -> str:
+    """'Hindi, AAC 2 ch' for one audio track."""
+    extra = f" ({t['title']})" if t["extra"] and t["title"] else ""
+    return f"{audio.language_name(t['language'])}, {(t['codec_name'] or '?').upper()} {t['channels']} ch{extra}"
+
+
+def ask_audio(files: list[Path], want: str) -> dict[Path, int]:
+    """Ask which audio track to keep, for files with more than one language. All questions
+    come before the first conversion, so you can walk away. Files with the same tracks
+    (a season) share one question. Returns {file: stream index}."""
+    groups: dict[tuple, list[Path]] = {}
+    for f in files:
+        try:
+            found = audio.tracks(f)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            continue  # convert() reports the bad file
+        if len({t["language"] for t in found}) > 1:
+            groups.setdefault(tuple((t["index"], describe(t)) for t in found), []).append(f)
+    chosen: dict[Path, int] = {}
+    for group in groups.values():
+        found = audio.tracks(group[0])
+        best = audio.pick(found, want)
+        say(f"\n{group[0].name}" + (f"  (and {len(group) - 1} more with the same tracks)" if len(group) > 1 else ""))
+        say("  This file has more than one audio language:")
+        for n, t in enumerate(found, 1):
+            say(f"    {n}. {describe(t)}" + ("   <- Enter picks this" if t is best else ""))
+        while True:
+            answer = input(f"  Which one do you want? [1-{len(found)}, Enter = {found.index(best) + 1}] ").strip()
+            if not answer or (answer.isdecimal() and 1 <= int(answer) <= len(found)):
+                break
+        track = found[int(answer) - 1] if answer else best
+        chosen.update({f: track["index"] for f in group})
+    return chosen
+
+
+def convert(src: Path, want: str, track: int | None = None) -> tuple[Path, str]:
+    """Returns (file to import, what happened). track: the audio stream the user chose."""
     info = probe(src)
-    v, a = info["video"], info["audio"]
+    v, audios = info["video"], info["audios"]
+    a = next((t for t in audios if t["index"] == track), None) or audio.pick(audios, want)
     if v is None:
         raise RuntimeError("This file has no video stream.")
     vin, vout, vdesc = video_args(v)
     aout, adesc = audio_args(a)
     subs = info["text_subs"]
     say(f"  {vdesc}; {adesc}; {len(subs)} subtitle track(s) kept")
+    if a:
+        others = [audio.language_name(t["language"]) + (f" {t['title'] or 'extra'}" if t["extra"] else "")
+                  for t in audios if t is not a]
+        say(f"  audio language: {audio.language_name(a['language'])}"
+            + (f" (not kept: {', '.join(others)})" if others else ""))
+        if track is None and want != audio.FIRST and a["language"] != want:
+            say(f"  NOTE: this file has no audio track marked {audio.language_name(want)}.")
     if info["picture_subs"]:
         say(f"  {len(info['picture_subs'])} picture subtitle track(s) (PGS/VobSub) cannot be kept.")
 
     copy_all = vout == ["-c:v", "copy"] and aout in ([], ["-c:a", "copy"])
-    if (copy_all and src.suffix.lower() in (".mp4", ".m4v")
+    if (copy_all and len(audios) <= 1 and src.suffix.lower() in (".mp4", ".m4v")
             and all(s.get("codec_name") == "mov_text" for s in subs)):
         return src, "already fits; nothing to convert"
 
@@ -242,7 +293,8 @@ def convert(src: Path) -> tuple[Path, str]:
     tmp = out.with_name(out.stem + ".part.mp4")
     cmd = (["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1",
             "-nostats"] + vin + ["-i", str(src), "-map", f"0:{v['index']}"]
-           + (["-map", f"0:{a['index']}"] if a else [])
+           + (["-map", f"0:{a['index']}", "-metadata:s:a:0", f"language={a['language']}",
+               "-disposition:a:0", "default"] if a else [])
            + vout + aout + subtitle_args(subs)
            + ["-map_chapters", "-1", "-movflags", "+faststart", str(tmp)])
     started = time.monotonic()
@@ -271,7 +323,8 @@ def api_token() -> str:
 
 def upload(path: Path, name: str, token: str) -> str:
     """curl, not Python: Homebrew Python is blocked from LAN addresses (macOS Local Network)."""
-    url = f"{SERVER}/api/uploads?filename={urllib.parse.quote(name)}"
+    # audio=first: the file has only the track chosen here.
+    url = f"{SERVER}/api/uploads?filename={urllib.parse.quote(name)}&audio=first"
     # The header goes in on stdin (curl -K -), so the token never shows in `ps`.
     config = f'header = "X-Api-Token: {token}"\n'
     proc = subprocess.run(
@@ -303,7 +356,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("paths", nargs="+", help="video files or folders")
     ap.add_argument("--upload", action="store_true", help=f"import each result to {SERVER}")
+    ap.add_argument("--audio", default=audio.DEFAULT_LANGUAGE, metavar="LANG",
+                    help="audio language to keep: eng (default), jpn, hin, ..., or first (the file's own default)")
+    ap.add_argument("--ask", action="store_true", help="ask when a file has more than one audio language")
     args = ap.parse_args()
+    want = args.audio if args.audio == audio.FIRST else subtitles.normalize_language(args.audio, known_only=True)
+    if want == "und":
+        ap.error(f"unknown audio language: {args.audio}")
 
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
@@ -314,12 +373,17 @@ def main() -> int:
         say("No video files.")
         return 1
     token = api_token() if args.upload else None
+    try:
+        chosen = ask_audio(files, want) if args.ask and sys.stdin.isatty() else {}
+    except (KeyboardInterrupt, EOFError):
+        say("\nStopped.")
+        return 130
 
     ok, failed = 0, []
     for i, src in enumerate(files, 1):
         say(f"\n[{i}/{len(files)}] {src.name}")
         try:
-            out, what = convert(src)
+            out, what = convert(src, want, chosen.get(src))
             say(f"  {what}")
             if out != src:
                 say(f"  saved: {out}")

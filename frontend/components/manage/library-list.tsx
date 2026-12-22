@@ -30,7 +30,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Progress } from "@/components/ui/progress";
 import { Img } from "@/components/browse/img";
-import { epCode, fmtRuntime, fmtTime, media, setWatched, type AdminVideo, type ShowMeta } from "@/lib/api";
+import { audioLabel, epCode, fmtRuntime, fmtTime, media, setWatched, type AdminVideo, type ShowMeta } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 /** What the page should open: a dialog for one video or one show. */
@@ -77,6 +77,7 @@ export function VideoRow(props: {
     fmtRuntime(v.duration),
     fmtSize(v.size_bytes),
     v.source === "upload" ? "Imported" : "",
+    audioLabel(v.audio_lang),
   ].filter(Boolean);
 
   return (

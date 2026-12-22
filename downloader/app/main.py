@@ -41,7 +41,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import library, playback, subtitles, tenrai, tvmaze
+from . import audio, library, playback, subtitles, tenrai, tvmaze
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 MEDIA_DIR = DATA_DIR / "media"
@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS videos (
     -- Per-episode overrides of the show's markers (seconds; NULL = use the show's).
     intro_start INTEGER,
     intro_end   INTEGER,
-    credits_before_end INTEGER
+    credits_before_end INTEGER,
+    audio_want  TEXT,                       -- import only: language to keep, or "first"; NULL = English
+    audio_lang  TEXT                        -- the language kept, e.g. eng; NULL = not known
 )
 """
 # Per-show settings from the web form: intro/credits markers and optional artwork.
@@ -130,6 +132,8 @@ ADDED_COLUMNS = {
     "intro_start": "INTEGER",
     "intro_end": "INTEGER",
     "credits_before_end": "INTEGER",
+    "audio_want": "TEXT",
+    "audio_lang": "TEXT",
 }
 
 SHOWS_ADDED_COLUMNS = {"art": "TEXT", "art_version": "INTEGER", "year": "INTEGER", "description": "TEXT"}
@@ -482,24 +486,18 @@ def fetch(vid: str, url: str, headers: dict, convert: bool) -> None:
 # --- conversion ---------------------------------------------------------------
 
 def probe(path: Path) -> dict:
-    """The first video and audio stream of a file, and its duration, from ffprobe."""
+    """The first video stream of a file, and its duration, from ffprobe."""
     proc = subprocess.run(
         ["ffprobe", "-v", "error", "-of", "json",
-         "-show_entries", "stream=codec_type,codec_name,height,pix_fmt,channels,color_transfer:format=duration",
+         "-show_entries", "stream=codec_type,codec_name,height,pix_fmt,color_transfer:format=duration",
          str(path)],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
         raise RuntimeError("ffmpeg cannot read this file. It is not a video, or it is damaged.")
     data = json.loads(proc.stdout)
-    streams = data.get("streams", [])
-
-    def first(kind: str) -> dict:
-        return next((s for s in streams if s.get("codec_type") == kind), {})
-
     return {
-        "video": first("video"),
-        "audio": first("audio"),
+        "video": next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {}),
         "duration": float(data.get("format", {}).get("duration") or 0),
     }
 
@@ -524,10 +522,11 @@ def audio_args(a: dict) -> list[str]:
     return ["-c:a", "aac", "-ac", str(channels), "-b:a", bitrate]
 
 
-def convert_to_mp4(vid: str, src: Path) -> None:
-    """Write <vid>.mp4 as H.264/AAC, max 1080p. Copies a stream when it already fits."""
+def convert_to_mp4(vid: str, src: Path, want_audio: str | None = None) -> None:
+    """Write <vid>.mp4 as H.264/AAC, max 1080p. Copies a stream when it already fits.
+    Keeps one audio track: want_audio's language, English by default (see audio.pick)."""
     info = probe(src)
-    v, a = info["video"], info["audio"]
+    v, a = info["video"], audio.pick(audio.tracks(src), want_audio or audio.DEFAULT_LANGUAGE)
     if not v:
         raise RuntimeError("The downloaded file has no video stream.")
     # 8-bit 4:2:0 H.264 up to 1080p is what every Roku plays.
@@ -536,7 +535,7 @@ def convert_to_mp4(vid: str, src: Path) -> None:
 
     tmp = MEDIA_DIR / f"{vid}.conv.mp4"
     cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1",
-           "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?"]
+           "-i", str(src), "-map", "0:v:0"]
     if video_ok:
         cmd += ["-c:v", "copy"]
     else:
@@ -546,7 +545,8 @@ def convert_to_mp4(vid: str, src: Path) -> None:
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
                 "-vf", vf]
     if a:
-        cmd += audio_args(a)
+        cmd += ["-map", f"0:{a['index']}", "-metadata:s:a:0", f"language={a['language']}",
+                "-disposition:a:0", "default"] + audio_args(a)
     cmd += ["-movflags", "+faststart", str(tmp)]
 
     with _convert_lock:
@@ -564,6 +564,7 @@ def convert_to_mp4(vid: str, src: Path) -> None:
             raise RuntimeError(f"ffmpeg failed: {err.strip()[-300:]}")
 
     tmp.rename(MEDIA_DIR / f"{vid}.mp4")
+    set_fields(vid, audio_lang=a["language"] if a else None)
     src.unlink(missing_ok=True)
 
 
@@ -580,7 +581,7 @@ def import_file(row: sqlite3.Row) -> None:
         set_fields(vid, duration=int(duration))
         make_thumbnail(vid, src, duration)
         extract_embedded_subtitles(vid, src)
-        convert_to_mp4(vid, src)
+        convert_to_mp4(vid, src, row["audio_want"])
         mp4 = MEDIA_DIR / f"{vid}.mp4"
         set_fields(vid, status="ready", progress=1, size_bytes=mp4.stat().st_size)
     except Exception as e:  # ffprobe/ffmpeg fail in many ways; all mean "this import failed"
@@ -794,8 +795,16 @@ def create_download(req: DownloadRequest) -> dict:
 
 
 @app.post("/api/uploads", status_code=202, dependencies=[Depends(require_token)])
-async def upload_file(request: Request, filename: str = Query(min_length=1, max_length=255)) -> dict:
-    """Import a video file. The request body is the raw file; it streams straight to disk."""
+async def upload_file(
+    request: Request,
+    filename: str = Query(min_length=1, max_length=255),
+    audio_language: str = Query(default=audio.DEFAULT_LANGUAGE, alias="audio", max_length=20),
+) -> dict:
+    """Import a video file. The request body is the raw file; it streams straight to disk.
+    audio: which language to keep when the file has several, e.g. eng or jpn, or "first"."""
+    want = audio_language if audio_language == audio.FIRST else subtitles.normalize_language(audio_language, known_only=True)
+    if want == "und":
+        raise HTTPException(400, "audio must be a language code such as eng, or \"first\".")
     ext = Path(filename).suffix.lower()
     if ext not in IMPORT_EXTS:
         raise HTTPException(400, f"Not a video file type I import: {ext or 'no extension'}.")
@@ -825,10 +834,10 @@ async def upload_file(request: Request, filename: str = Query(min_length=1, max_
     fields = library.guess(Path(filename).stem, default_kind="movie")
     with db() as conn:
         conn.execute(
-            "INSERT INTO videos (id, url, status, created_at, source, title, kind, show, season, episode, year) "
-            "VALUES (?, ?, 'queued', ?, 'upload', ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO videos (id, url, status, created_at, source, title, kind, show, season, episode, year, audio_want) "
+            "VALUES (?, ?, 'queued', ?, 'upload', ?, ?, ?, ?, ?, ?, ?)",
             (vid, f"upload:{filename}", time.time(), fields["title"], fields["kind"],
-             fields["show"], fields["season"], fields["episode"], fields["year"]),
+             fields["show"], fields["season"], fields["episode"], fields["year"], want),
         )
     WAKE["upload"].set()
     return {"id": vid, "status": "queued"}

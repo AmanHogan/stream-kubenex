@@ -107,6 +107,8 @@ export interface AdminVideo {
   intro_start: number | null;
   intro_end: number | null;
   credits_before_end: number | null;
+  /** The audio language kept on import (ISO 639-2), or null when not known. */
+  audio_lang?: string | null;
   subtitles: Subtitle[];
   artwork: Artwork;
   thumbnail: string;
@@ -303,3 +305,24 @@ export function fmtTime(s: number | null | undefined): string {
 
 /** File types the server imports (IMPORT_EXTS in main.py). */
 export const IMPORT_EXTS = [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts", ".mts", ".wmv", ".flv", ".mpg", ".mpeg"];
+
+/** Audio languages the import can keep. "first" = the file's own default track. */
+export const AUDIO_CHOICES: Record<string, string> = {
+  eng: "English",
+  jpn: "Japanese",
+  spa: "Spanish",
+  hin: "Hindi",
+  fre: "French",
+  ger: "German",
+  ita: "Italian",
+  por: "Portuguese",
+  kor: "Korean",
+  chi: "Chinese",
+  first: "The file’s default",
+};
+
+/** "eng" → "English audio"; "" when the server does not know. */
+export function audioLabel(code: string | null | undefined): string {
+  if (!code || code === "und") return "";
+  return `${AUDIO_CHOICES[code] ?? code.toUpperCase()} audio`;
+}

@@ -6,7 +6,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { api, getToken, IMPORT_EXTS } from "@/lib/api";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { api, AUDIO_CHOICES, getToken, IMPORT_EXTS } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 interface Upload {
@@ -14,6 +15,8 @@ interface Upload {
   name: string;
   size: number;
   sent: number;
+  /** Language to keep when the file has several. */
+  audio: string;
   state: "queued" | "sending" | "done" | "failed";
   error?: string;
   xhr?: XMLHttpRequest;
@@ -31,6 +34,7 @@ export function AddVideos({ onAdded }: { onAdded: () => void }) {
   const [sending, setSending] = useState(false);
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [over, setOver] = useState(false);
+  const [audio, setAudio] = useState("eng");
   const picker = useRef<HTMLInputElement>(null);
   const running = useRef(false);
   const queue = useRef<Upload[]>([]);
@@ -70,7 +74,7 @@ export function AddVideos({ onAdded }: { onAdded: () => void }) {
     return new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
       patch(u.key, { state: "sending", xhr });
-      xhr.open("POST", `/api/uploads?filename=${encodeURIComponent(u.name)}`);
+      xhr.open("POST", `/api/uploads?filename=${encodeURIComponent(u.name)}&audio=${u.audio}`);
       xhr.setRequestHeader("X-Api-Token", getToken());
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
       xhr.upload.onprogress = (e) => patch(u.key, { sent: e.loaded });
@@ -117,7 +121,7 @@ export function AddVideos({ onAdded }: { onAdded: () => void }) {
       .map((f): Upload => {
         const key = `${f.name}-${f.size}-${Date.now()}-${Math.random()}`;
         fileFor.set(key, f);
-        return { key, name: f.name, size: f.size, sent: 0, state: "queued" };
+        return { key, name: f.name, size: f.size, sent: 0, audio, state: "queued" };
       });
     if (!fresh.length) return;
     setUploads((u) => [...u, ...fresh]);
@@ -164,38 +168,57 @@ export function AddVideos({ onAdded }: { onAdded: () => void }) {
         </div>
       </form>
 
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setOver(true);
-        }}
-        onDragLeave={() => setOver(false)}
-        onDrop={onDrop}
-        onClick={() => picker.current?.click()}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && picker.current?.click()}
-        className={cn(
-          "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed p-5 text-center transition",
-          over ? "border-primary bg-primary/10" : "border-white/15 bg-neutral-950 hover:border-white/40",
-        )}
-      >
-        <Upload className={cn("size-8", over ? "text-primary" : "text-neutral-400")} />
-        <p className="font-semibold">Drop video files here, or click to choose</p>
-        <p className="text-xs text-neutral-500">
-          {IMPORT_EXTS.join(" ")}. Big files: convert them on the Mac first with “Convert for Roku”.
-        </p>
-        <input
-          ref={picker}
-          type="file"
-          multiple
-          hidden
-          accept={`video/*,${IMPORT_EXTS.join(",")}`}
-          onChange={(e) => {
-            if (e.target.files) add(e.target.files);
-            e.target.value = "";
+      <div className="flex flex-col gap-3">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setOver(true);
           }}
-        />
+          onDragLeave={() => setOver(false)}
+          onDrop={onDrop}
+          onClick={() => picker.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && picker.current?.click()}
+          className={cn(
+            "flex flex-1 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed p-5 text-center transition",
+            over ? "border-primary bg-primary/10" : "border-white/15 bg-neutral-950 hover:border-white/40",
+          )}
+        >
+          <Upload className={cn("size-8", over ? "text-primary" : "text-neutral-400")} />
+          <p className="font-semibold">Drop video files here, or click to choose</p>
+          <p className="text-xs text-neutral-500">
+            {IMPORT_EXTS.join(" ")}. Big files: convert them on the Mac first with “Convert for Roku”.
+          </p>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            accept={`video/*,${IMPORT_EXTS.join(",")}`}
+            onChange={(e) => {
+              if (e.target.files) add(e.target.files);
+              e.target.value = "";
+            }}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm">
+          <label htmlFor="audio-language" className="text-neutral-400">
+            If a file has several audio languages, keep
+          </label>
+          <Select value={audio} onValueChange={(v) => v && setAudio(v)}>
+            <SelectTrigger id="audio-language" className="min-w-44 bg-neutral-900">
+              <SelectValue>{AUDIO_CHOICES[audio]}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {Object.entries(AUDIO_CHOICES).map(([code, name]) => (
+                <SelectItem key={code} value={code}>
+                  {name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
       {uploads.length > 0 && (

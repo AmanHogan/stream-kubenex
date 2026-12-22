@@ -92,7 +92,15 @@ same way. Keep the page open until the upload reaches 100%; the page asks before
 The title is the file name. H.264/AAC files up to 1080p are only copied, which takes seconds.
 Other codecs are converted with ffmpeg, which takes a while on the Mini PCs.
 
-By curl (streams the file, any size):
+**Audio language.** A video keeps one audio track, because browsers cannot switch tracks inside
+an MP4. If a file has several languages, the import keeps English. To keep another one, change
+**If a file has several audio languages, keep** before you drop the file. If the file does not
+have that language, the import keeps the file's default track. Commentary and audio description
+tracks are skipped. Each row on Manage shows the language that was kept. The other tracks are
+gone after the import; to change the language, import the file again.
+
+By curl (streams the file, any size). Add `&audio=jpn` for another language, or `&audio=first`
+for the file's default track:
 
 ```bash
 curl -X POST "http://192.168.4.247/api/uploads?filename=my-video.mp4" -H "X-Api-Token: $TOKEN" -T ~/Downloads/my-video.mp4
@@ -115,7 +123,10 @@ This builds `~/Applications/Convert for Roku.app`. Drag it to the Dock. Then:
 
 1. **Drop** video files or folders on the icon, or **click** it to pick files.
 2. Choose **Convert only** or **Convert and upload**.
-3. A Terminal window shows the progress. A notification says when it is done.
+3. If a file has more than one audio language, the Terminal window asks which one to keep.
+   Press Enter for English. It asks everything before the first conversion, and only once for
+   files with the same tracks (a season).
+4. A Terminal window shows the progress. A notification says when it is done.
 
 The first run asks to let the app control Terminal: allow it. Run `make-mac-app.sh` again if
 you move the repo; the app calls `scripts/mac-convert.py` by its full path.
@@ -129,13 +140,16 @@ scripts/mac-convert.py ~/Downloads/*.mkv
 scripts/mac-convert.py --upload ~/Downloads/Naruto
 ```
 
+Without the app it does not ask; it keeps English. Add `--ask` to be asked, or `--audio jpn` to
+keep another language.
+
 What it does (the same rules as the server, so the server never re-encodes):
 
 | Part | Rule |
 |---|---|
 | Video | Copies H.264 8-bit up to 1080p. Otherwise encodes with `h264_videotoolbox` (8 Mb/s at 1080p), scaled to max 1080p. |
 | HDR | HDR10 and HLG are converted to SDR BT.709 on the GPU (`scale_vt`). Homebrew's ffmpeg has no `zscale`, so the server's tone-map filter does not work on the Mac. |
-| Audio | First track. Copies AAC with 6 channels or fewer. Otherwise AAC, 5.1 at most (384k) or stereo (160k). |
+| Audio | One track: English if the file has it, else the file's default track (`downloader/app/audio.py`, shared with the server). Copies AAC with 6 channels or fewer. Otherwise AAC, 5.1 at most (384k) or stereo (160k). |
 | Subtitles | Text tracks (SRT, ASS, WebVTT) go into the MP4 with their language and Forced/SDH flags; the server extracts them on import. Picture tracks (PGS, VobSub) cannot be kept. |
 | Output | `<name>.mp4` next to the input (`<name> (Roku).mp4` if that is taken). An MP4 that already fits is not touched. |
 | Upload | `--upload` sends each result to `/api/uploads` as `<name>.mp4`, so the library guesses the show and episode from the original name. It reads the token with `kubectl` (Tailscale must be on) and never prints it. |

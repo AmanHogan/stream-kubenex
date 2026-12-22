@@ -5,6 +5,8 @@
 # Use the app:
 #   - Drop video files (or folders) on its icon, or click it to pick files.
 #   - Choose "Convert only" or "Convert and upload".
+#   - If a file has more than one audio language, the Terminal window asks which one to
+#     keep. Press Enter for English.
 #   - A Terminal window shows the progress; a notification says when it is done.
 # The first run asks to let the app control Terminal: allow it.
 #
@@ -46,7 +48,7 @@ on convertFiles(theFiles)
 	end repeat
 	tell application "Terminal"
 		activate
-		do script "clear; python3 " & quoted form of converter & " " & args
+		do script "clear; python3 " & quoted form of converter & " --ask " & args
 	end tell
 end convertFiles
 EOF
