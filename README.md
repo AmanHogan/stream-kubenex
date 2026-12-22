@@ -5,8 +5,11 @@ Download videos with yt-dlp on the k3s cluster and stream them on the LAN to a p
 ![Where stream-kubenex runs: Rokus and the Mac on the LAN call 192.168.4.247; one pod (nginx + FastAPI app) on k3s-agent-2 keeps the videos on a USB SSD](docs/diagrams/architecture.drawio.svg)
 
 - One pod on k3s-agent-2 has two containers. **nginx** serves `/media/*` from disk with range
-  requests (so the Roku can seek) and sends everything else to the **app** (FastAPI, yt-dlp,
-  ffmpeg, SQLite).
+  requests (so the Roku can seek) and sends `/api/*` to the **app** (FastAPI, yt-dlp, ffmpeg,
+  SQLite).
+- The **web app** (`frontend/`: Next.js, React, TypeScript, Tailwind, shadcn/ui) runs in its own
+  Deployment, `stream-web`. nginx sends every other path to it. It looks like the Roku channel,
+  made for a computer: browse rows, details, a player, and a Manage page.
 - Videos are H.264 + AAC MP4, max 1080p, with `+faststart`. The Roku plays them directly.
 - If a site has no H.264 format, the app downloads the best format and converts it once
   with ffmpeg (status `converting`). Streams that already fit are copied, not re-encoded.
@@ -14,7 +17,7 @@ Download videos with yt-dlp on the k3s cluster and stream them on the LAN to a p
 - HDR video (HDR10, HLG) is tone-mapped to SDR BT.709. Without this, it looks grey and washed out.
 - Audio with more than 6 channels (7.1 TrueHD, DTS-HD) is mixed down to 5.1 AAC. A Roku plays
   8-channel AAC as silence.
-- Two lanes, one download each. Page URLs from the web form wait in a queue. Media URLs from
+- Two lanes, one download each. Page URLs from the web app wait in a queue. Media URLs from
   the browser extension start at once, because signed URLs expire in minutes.
 - New downloads fail when the disk has less than `MIN_FREE_GB` (15) free.
 - The Roku cannot use Tailscale, so every URL uses the LAN IP `192.168.4.247` (MetalLB).
@@ -23,8 +26,10 @@ Download videos with yt-dlp on the k3s cluster and stream them on the LAN to a p
 
 | What | Where |
 |---|---|
-| Web form | http://192.168.4.247 (asks for the API token once) |
-| Import your own files | Web form → **Import video files from this computer…** |
+| Web app (home Wi-Fi) | http://192.168.4.247 |
+| Web app (anywhere on Tailscale) | https://stream.amanhogan.com or https://stream.tail2ba360.ts.net |
+| Sign in | The web app asks for the API token once per browser (command below) |
+| Import your own files | Web app → **Manage** → drop files on **Drop video files here** |
 | Browser extension | `extension/` (see below) |
 | Add by curl | `curl -X POST http://192.168.4.247/api/downloads -H "X-Api-Token: $TOKEN" -H 'Content-Type: application/json' -d '{"url":"<url>"}'` |
 | Roku library | http://192.168.4.247/api/library (no token). `/api/feed` is the old flat list, kept for older channel builds. |
@@ -41,19 +46,48 @@ Each video is a **movie**, a **TV episode** (show, season, episode) or a **clip*
   `Show Season 2 Episode 5` become episodes; `Movie Name (2010).mp4` or `Movie.Name.2010.1080p.mkv`
   become movies; anything else becomes a movie with the file name as title.
 - Downloads become episodes when the site gives yt-dlp series data, otherwise clips.
-- Fix anything with **Edit** on the web form. The **TV shows** view groups by show and season.
+- Fix anything on **Manage**: **⋯** on a video → **Edit details**. The **TV shows** tab groups
+  by show and season.
 
-Get the token on the Mac:
+Copy the token on the Mac (it is not printed):
 
 ```bash
-kubectl get secret stream-api -n stream -o jsonpath='{.data.token}' | base64 -d; echo
+kubectl get secret stream-api -n stream -o jsonpath='{.data.token}' | base64 -d | pbcopy
+```
+
+## Web app (`frontend/`)
+
+Next.js 16 (App Router) + React + TypeScript + Tailwind v4 + shadcn/ui. It only shows pages: the
+browser calls `/api` and loads `/media` on the same address, so there is no CORS and no API
+URL to set.
+
+| Page | What it does |
+|---|---|
+| `/login` | Asks for the API token and checks it against `/api/videos`. "Remember me" keeps it in `localStorage`, otherwise only for this tab. |
+| `/` | Billboard, Continue Watching, Recently Added, TV Shows, Movies, a row per genre, Watch It Again, Clips. |
+| `/shows`, `/movies`, `/clips`, `/search` | Grids of the same cards. Press `/` to search. |
+| Details popup | Play or Resume, Start over, watched marks, seasons and episodes. |
+| `/watch/<id>` | Player: resume, subtitles (remembered per browser), Skip Intro, Up Next, progress to the server every 10 s. Keys: space/k, ←/→ (10 s), ↑/↓, m, f, c, Esc. |
+| `/manage` | Download a link, drop files to import (one at a time, with progress), In progress, and per video: watched, Edit, Subtitles, Artwork, Delete, Retry. Per show: Details, Intro & credits, Artwork, Match (TVmaze, MyAnimeList), season watched. |
+
+Run it on the Mac against the live server (writes go to the real library):
+
+```bash
+cd frontend && npm install && npm run dev
+```
+
+`next.config.ts` sends `/api` and `/media` to `http://192.168.4.247` in dev only. Set
+`STREAM_API=http://localhost:8000` for a local FastAPI. Check before a push:
+
+```bash
+cd frontend && npx tsc --noEmit && npm run lint && npm run build
 ```
 
 ## Import your own video files
 
-Click **Import video files from this computer…** on the web form and pick one or more files
+On **Manage**, drop one or more files on **Drop video files here**, or click it to pick them
 (mp4, mov, mkv, webm, avi, ts and more). Files from a USB drive or a network share work the
-same way: pick them in the file window. Keep the page open until the upload reaches 100%.
+same way. Keep the page open until the upload reaches 100%; the page asks before you close it.
 
 The title is the file name. H.264/AAC files up to 1080p are only copied, which takes seconds.
 Other codecs are converted with ffmpeg, which takes a while on the Mini PCs.
@@ -145,11 +179,16 @@ need a login do not work (by design). DRM sites (Netflix, Disney+, Prime) cannot
 ![Build and deploy: git push, Jenkins polls, kaniko builds and pushes to the registry, a commit to kubernetes-homelab, ArgoCD syncs namespace stream](docs/diagrams/cicd.drawio.svg)
 
 A push to `main` is live in 5 to 8 minutes: up to 3 minutes for Jenkins to poll, about
-2 minutes to build, then up to 3 minutes for ArgoCD to poll the infra repo. The Deployment
-uses `Recreate`: the old pod stops before the new one starts, so **do not push during an
-upload or a conversion**.
+2 minutes to build, then up to 3 minutes for ArgoCD to poll the infra repo.
 
-- The Kubernetes manifests live in `kubernetes-homelab/manifests/stream-kubenex/`, not here.
+Jenkins builds only what changed since the last good build:
+
+| Folder changed | Image | Deployment | Restart |
+|---|---|---|---|
+| `downloader/` | `stream-kubenex` | `stream` | `Recreate`: the old pod stops first. **Do not push during an upload or a conversion.** |
+| `frontend/` | `stream-kubenex-web` | `stream-web` | Rolling update. Uploads and playback keep running. |
+
+- The Kubernetes manifests live in `kubernetes-homelab/apps/stream-kubenex/`, not here.
   The ArgoCD Application is `kubernetes-homelab/argocd-apps/stream-kubenex.yaml`.
 - Jenkins job: Pipeline from SCM, `https://github.com/AmanHogan/stream-kubenex.git`, branch
   `main`, credential `github-pat`, script path `Jenkinsfile`. The `Jenkinsfile` sets the
@@ -212,8 +251,8 @@ Subtitles are WebVTT files next to each video (`media/<id>.sub<n>.vtt`), listed 
   and are skipped.
 - **Downloads:** yt-dlp also fetches the site's own subtitles in `SUB_LANGS` (default English;
   never auto-generated captions). Best effort: a site without subtitles still downloads.
-- **By hand:** web form → **Subtitles** on a video → **Add subtitle file…** (.srt, .vtt, .ass,
-  .ssa; any encoding). The language comes from the menu or the file name
+- **By hand:** Manage → **⋯** on a video → **Subtitles** → **Choose a subtitle file** (.srt,
+  .vtt, .ass, .ssa; any encoding). The language comes from the Language box or the file name
   (`Show S01E05.en.srt`, `Movie.eng.forced.srt`). Use this for videos imported before subtitles
   existed, whose original files are gone.
 
@@ -223,11 +262,11 @@ remembered on the Roku for the next video. With subtitles off, a **Forced** trac
 
 ## Watch progress
 
-The Roku reports the position to the server every 15 seconds and on stop
-(`POST /api/progress/{id}`), so progress, Continue Watching and Watched marks are the same on
-every device and on the web form. A video counts as **watched** when it reaches the credits:
+The Roku reports the position to the server every 15 seconds and on stop, and the web player
+every 10 seconds and on pause (`POST /api/progress/{id}`), so progress, Continue Watching and
+Watched marks are the same on every device. A video counts as **watched** when it reaches the credits:
 
-- the show's **credits** marker (web form → TV shows → **Intro & credits**), or the episode's
+- the show's **credits** marker (Manage → TV shows → **Intro & credits**), or the episode's
   own override (Edit), given as time before the end;
 - otherwise the last 2 minutes (10% for videos under 20 minutes).
 
@@ -238,7 +277,7 @@ secret, and they change watch state only.
 
 ## Show and episode data from TVmaze
 
-Web form → TV shows → **Match** on a show: search TVmaze (free, no key), pick the right show,
+Manage → TV shows → **Match** on a show: search TVmaze (free, no key), pick the right show,
 and the server copies the show and **all its episodes** into its own database
 (`tvmaze_shows`, `tvmaze_episodes`). That is 3 calls per show; nothing calls TVmaze again
 until you press **Refresh**. It fills in only what is missing:
@@ -253,13 +292,13 @@ episode number. TVmaze has few synopses for some anime (13 of original Naruto's 
 episodes). For those, the same panel has a **MyAnimeList (anime)** section: link the show to
 its MyAnimeList entry (through [Tenrai](https://tenrai.org), the successor of the Jikan API,
 free and keyless) and the server copies every episode's synopsis (`anime_shows`,
-`anime_episodes`; about 1 call per 100 episodes). It fills only what TVmaze left empty. Data is CC BY-SA, credited on the web form. Movies are not covered (TVmaze is
+`anime_episodes`; about 1 call per 100 episodes). It fills only what TVmaze left empty. Data is CC BY-SA, credited in the web app footer. Movies are not covered (TVmaze is
 TV only).
 
 ## Artwork and show details
 
-Each show and each movie can have three pictures (web form → TV shows → **Artwork**, or
-**Artwork** on a movie). The server crops or fits each one, so any size works:
+Each show and each movie can have three pictures (Manage → TV shows → **Artwork**, or
+**⋯** → **Artwork** on a movie). The server crops or fits each one, so any size works:
 
 | Picture | Shape | Used for |
 |---|---|---|
