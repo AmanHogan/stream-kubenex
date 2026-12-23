@@ -67,7 +67,7 @@ URL to set.
 | `/` | Billboard, Continue Watching, Recently Added, TV Shows, Movies, a row per genre, Watch It Again, Clips. |
 | `/shows`, `/movies`, `/clips`, `/search` | Grids of the same cards. Press `/` to search. |
 | Details popup | Play or Resume, Start over, watched marks, seasons and episodes. |
-| `/watch/<id>` | Player: resume, subtitles (remembered per browser), Skip Intro, Up Next, progress to the server every 10 s. Keys: space/k, ←/→ (10 s), ↑/↓, m, f, c, Esc. |
+| `/watch/<id>` | Player: resume, subtitles (remembered per browser), Skip Intro, Up Next, progress to the server every 10 s. Asks "Are you still watching?" before the next episode after 3 episodes in a row, or 90 minutes, with no input (`lib/still-watching.ts`). Keys: space/k, ←/→ (10 s), ↑/↓, m, f, c, Esc. |
 | `/manage` | Download a link, drop files to import (one at a time, with progress), In progress, and per video: watched, Edit, Subtitles, Artwork, Delete, Retry. Per show: Details, Intro & credits, Artwork, Match (TVmaze, MyAnimeList), season watched. |
 
 Run it on the Mac against the live server (writes go to the real library):

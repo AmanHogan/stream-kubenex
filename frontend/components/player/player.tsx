@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Img } from "@/components/browse/img";
 import { epCode, fmtClock, media, reportProgress, type Video } from "@/lib/api";
+import { noteAutoStart, noteInput, shouldAsk } from "@/lib/still-watching";
 import { cn } from "@/lib/utils";
 
 const SUB_KEY = "subtitleLanguage"; // "off" or a language code, remembered per browser
@@ -81,6 +82,7 @@ export function Player({ video, next, startAt, onExit }: Props) {
   const [upNextDismissed, setUpNextDismissed] = useState(false);
   const [countdown, setCountdown] = useState(UP_NEXT_SECONDS);
   const [waiting, setWaiting] = useState(true);
+  const [asking, setAsking] = useState(false); // "Are you still watching?"
 
   // --- progress ---------------------------------------------------------------
   const save = useCallback(() => {
@@ -175,6 +177,35 @@ export function Player({ video, next, startAt, onExit }: Props) {
     if (next) router.replace(`/watch/${next.id}?from=start`);
   }, [next, router]);
 
+  /** The next episode starts by itself, unless nobody seems to be watching. */
+  const autoNext = useCallback(() => {
+    if (shouldAsk()) {
+      el.current?.pause();
+      setAsking(true);
+      return;
+    }
+    noteAutoStart();
+    goNext();
+  }, [goNext]);
+
+  // Any real input counts as "still watching". Browsers can send a move event when the page
+  // changes under a resting mouse, so a move counts only when the position changed.
+  useEffect(() => {
+    let last = "";
+    const onMove = (e: PointerEvent) => {
+      const at = `${e.screenX},${e.screenY}`;
+      if (last && at !== last) noteInput();
+      last = at;
+    };
+    const events = ["pointerdown", "keydown", "wheel"] as const;
+    window.addEventListener("pointermove", onMove);
+    for (const e of events) window.addEventListener(e, noteInput);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      for (const e of events) window.removeEventListener(e, noteInput);
+    };
+  }, []);
+
   const poke = useCallback(() => {
     setChrome(true);
     if (hideTimer.current) clearTimeout(hideTimer.current);
@@ -193,6 +224,8 @@ export function Player({ video, next, startAt, onExit }: Props) {
     const onKey = (e: KeyboardEvent) => {
       const v = el.current;
       if (!v || e.metaKey || e.ctrlKey || e.altKey) return;
+      // The question is open: Enter and Space press its focused button.
+      if (asking && e.key !== "Escape") return;
       const keys: Record<string, () => void> = {
         " ": toggle,
         k: toggle,
@@ -217,7 +250,7 @@ export function Player({ video, next, startAt, onExit }: Props) {
     return () => window.removeEventListener("keydown", onKey);
     // chooseTrack only reads state that is in the list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [toggle, seek, toggleFull, close, poke, track, video.subtitles]);
+  }, [toggle, seek, toggleFull, close, poke, asking, track, video.subtitles]);
 
   // --- Skip Intro and Up Next ------------------------------------------------------
   const inIntro =
@@ -227,13 +260,12 @@ export function Player({ video, next, startAt, onExit }: Props) {
 
   useEffect(() => {
     if (!upNext || !playing) return;
-    if (countdown <= 0) {
-      goNext();
-      return;
-    }
-    const t = setTimeout(() => setCountdown((c) => c - 1), 1000);
+    const t = setTimeout(() => {
+      if (countdown <= 1) autoNext();
+      else setCountdown(countdown - 1);
+    }, 1000);
     return () => clearTimeout(t);
-  }, [upNext, playing, countdown, goNext]);
+  }, [upNext, playing, countdown, autoNext]);
 
   // --- render -------------------------------------------------------------------
   const pct = duration ? (time / duration) * 100 : 0;
@@ -288,7 +320,7 @@ export function Player({ video, next, startAt, onExit }: Props) {
         onSeeked={save}
         onEnded={() => {
           save();
-          if (next && !upNextDismissed) goNext();
+          if (next && !upNextDismissed) autoNext();
         }}
       >
         {video.subtitles.map((s) => (
@@ -314,19 +346,20 @@ export function Player({ video, next, startAt, onExit }: Props) {
         </button>
       </div>
 
-      {/* Skip Intro */}
+      {/* Skip Intro and Up Next need z-10: the bottom controls reach up behind them, and
+          without it their see-through top edge takes the clicks. */}
       {inIntro && (
         <button
           onClick={() => seek(video.intro_end ?? 0)}
-          className="absolute right-6 bottom-32 rounded border-2 border-white/70 bg-black/60 px-6 py-3 text-lg font-semibold transition hover:bg-white hover:text-black sm:right-12"
+          className="absolute right-6 bottom-32 z-10 rounded border-2 border-white/70 bg-black/60 px-6 py-3 text-lg font-semibold transition hover:bg-white hover:text-black sm:right-12"
         >
           Skip Intro
         </button>
       )}
 
       {/* Up Next */}
-      {upNext && next && (
-        <div className="absolute right-6 bottom-32 w-80 overflow-hidden rounded-lg bg-neutral-900/95 shadow-2xl ring-1 ring-white/10 sm:right-12">
+      {upNext && next && !asking && (
+        <div className="absolute right-6 bottom-32 z-10 w-80 overflow-hidden rounded-lg bg-neutral-900/95 shadow-2xl ring-1 ring-white/10 sm:right-12">
           <div className="relative aspect-video bg-black">
             <Img src={media(next.thumbnail)} className="size-full object-cover" />
             <div className="absolute inset-0 bg-gradient-to-t from-neutral-900 to-transparent" />
@@ -350,6 +383,40 @@ export function Player({ video, next, startAt, onExit }: Props) {
                 className="rounded bg-neutral-700 px-3 py-2 text-sm font-semibold hover:bg-neutral-600"
               >
                 Watch credits
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Are you still watching? */}
+      {asking && next && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="still-watching"
+          className="absolute inset-0 z-20 grid cursor-default place-items-center bg-black/85 px-6"
+        >
+          <div className="w-full max-w-md space-y-6 text-center">
+            <h2 id="still-watching" className="text-3xl font-bold">
+              Are you still watching{next.show ? ` ${next.show}` : ""}?
+            </h2>
+            <p className="text-neutral-400">
+              Next: {[epCode(next), next.title].filter(Boolean).join(" · ")}
+            </p>
+            <div className="flex flex-col gap-3">
+              <button
+                autoFocus
+                onClick={goNext}
+                className="flex items-center justify-center gap-2 rounded bg-white py-3 text-lg font-bold text-black hover:bg-white/80 focus-visible:ring-4 focus-visible:ring-primary focus-visible:outline-none"
+              >
+                <Play className="size-5 fill-black" /> Keep watching
+              </button>
+              <button
+                onClick={close}
+                className="rounded bg-neutral-700 py-3 text-lg font-semibold hover:bg-neutral-600 focus-visible:ring-4 focus-visible:ring-primary focus-visible:outline-none"
+              >
+                I’m done
               </button>
             </div>
           </div>
